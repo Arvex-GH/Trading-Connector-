@@ -1,9 +1,15 @@
-use std::{env, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    env,
+    net::SocketAddr,
+    sync::{atomic::{AtomicU64, Ordering}, Arc},
+    time::Duration,
+};
 
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::get,
     Json, Router,
 };
@@ -11,7 +17,7 @@ use chrono::{SecondsFormat, Utc};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::{net::TcpListener, sync::Semaphore, time};
+use tokio::{net::TcpListener, sync::{RwLock, Semaphore}, time};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tower_http::cors::CorsLayer;
 
@@ -26,6 +32,26 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 struct AppState {
     capture_slots: Arc<Semaphore>,
+    activity: Arc<RwLock<VecDeque<ActivityEntry>>>,
+    next_activity_id: Arc<AtomicU64>,
+}
+
+#[derive(Clone, Serialize)]
+struct ActivityEntry {
+    id: u64,
+    requested_at: String,
+    finished_at: Option<String>,
+    symbol: String,
+    interval: String,
+    duration_seconds: f64,
+    status: String,
+    event_count: Option<usize>,
+    summary: String,
+}
+
+#[derive(Serialize)]
+struct ActivityResponse {
+    requests: Vec<ActivityEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,18 +93,13 @@ impl ErrorResponse {
     }
 }
 
-async fn root() -> Json<Value> {
-    Json(json!({
-        "name": "Local Binance Candle Stream",
-        "usage": "GET /get-stream-candles/unplug=5?symbol=BTCUSDT&interval=1m",
-        "description": "Hold the request open for the requested number of seconds, then return every Binance kline update received during that window.",
-        "limits": {
-            "max_duration_seconds": MAX_CAPTURE_SECONDS,
-            "max_concurrent_captures": MAX_CONCURRENT_CAPTURES
-        },
-        "defaults": { "symbol": DEFAULT_SYMBOL, "interval": DEFAULT_INTERVAL },
-        "other_endpoints": { "health": "/health", "help": "/" }
-    }))
+async fn root() -> Html<&'static str> {
+    Html(include_str!("../static/index.html"))
+}
+
+async fn activity(State(state): State<AppState>) -> Json<ActivityResponse> {
+    let requests = state.activity.read().await.iter().cloned().collect();
+    Json(ActivityResponse { requests })
 }
 
 async fn health() -> Json<Value> {
@@ -126,26 +147,80 @@ async fn capture(
         );
     }
 
+    let request_id = state.next_activity_id.fetch_add(1, Ordering::Relaxed);
+    let requested_at = now_iso();
+    {
+        let mut activity = state.activity.write().await;
+        activity.push_front(ActivityEntry {
+            id: request_id,
+            requested_at,
+            finished_at: None,
+            symbol: symbol.clone(),
+            interval: interval.clone(),
+            duration_seconds: duration,
+            status: "Connecting".into(),
+            event_count: None,
+            summary: "Connecting to the candle stream".into(),
+        });
+        activity.truncate(100);
+    }
+
     let _slot = match state.capture_slots.clone().try_acquire_owned() {
         Ok(slot) => slot,
         Err(_) => {
+            finish_activity(&state, request_id, "Busy", "All capture slots are in use", None).await;
             return error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 ErrorResponse::new("All capture slots are busy; try again shortly"),
-            )
+            );
         }
     };
 
     match capture_from_binance(duration, &symbol, &interval).await {
-        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
-        Err(CaptureError::Connect(error)) => error_response(
-            StatusCode::BAD_GATEWAY,
-            ErrorResponse::with_detail("Could not connect to Binance's public WebSocket stream", error),
-        ),
-        Err(CaptureError::Read(error)) => error_response(
-            StatusCode::BAD_GATEWAY,
-            ErrorResponse::with_detail("Error while reading Binance's public WebSocket stream", error),
-        ),
+        Ok(result) => {
+            finish_activity(
+                &state,
+                request_id,
+                "Complete",
+                "Candle updates returned",
+                Some(result.event_count),
+            ).await;
+            (StatusCode::OK, Json(result)).into_response()
+        }
+        Err(CaptureError::Connect(error)) => {
+            finish_activity(&state, request_id, "Unavailable", "Could not connect to Binance", None).await;
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                ErrorResponse::with_detail("Could not connect to Binance's public WebSocket stream", error),
+            )
+        }
+        Err(CaptureError::Read(error)) => {
+            finish_activity(&state, request_id, "Interrupted", "The candle stream ended unexpectedly", None).await;
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                ErrorResponse::with_detail("Error while reading Binance's public WebSocket stream", error),
+            )
+        }
+    }
+}
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+async fn finish_activity(
+    state: &AppState,
+    request_id: u64,
+    status: &str,
+    summary: &str,
+    event_count: Option<usize>,
+) {
+    let mut activity = state.activity.write().await;
+    if let Some(entry) = activity.iter_mut().find(|entry| entry.id == request_id) {
+        entry.finished_at = Some(now_iso());
+        entry.status = status.to_string();
+        entry.summary = summary.to_string();
+        entry.event_count = event_count;
     }
 }
 
@@ -281,10 +356,15 @@ fn parse_args() -> Result<SocketAddr, String> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = parse_args().map_err(std::io::Error::other)?;
-    let state = AppState { capture_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CAPTURES)) };
+    let state = AppState {
+        capture_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CAPTURES)),
+        activity: Arc::new(RwLock::new(VecDeque::new())),
+        next_activity_id: Arc::new(AtomicU64::new(1)),
+    };
     let app = Router::new()
         .route("/", get(root))
         .route("/help", get(root))
+        .route("/api/activity", get(activity))
         .route("/health", get(health))
         .route("/get-stream-candles/{capture_spec}", get(capture))
         .with_state(state)

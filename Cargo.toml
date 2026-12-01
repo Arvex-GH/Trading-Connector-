@@ -2,7 +2,7 @@
 name = "local-binance-candle-stream"
 version = "0.1.0"
 edition = "2021"
-description = "Local HTTP endpoint that captures public Binance Spot candle updates"
+description = "Local candle activity dashboard and Binance Spot stream service"
 license = "MIT"
 
 [[bin]]
