@@ -224,6 +224,12 @@ async fn finish_activity(
     }
 }
 
+fn ensure_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
 fn is_supported_interval(interval: &str) -> bool {
     matches!(interval, "1m" | "3m" | "5m" | "15m" | "30m" | "1h" | "2h" | "4h" | "6h" | "8h" | "12h" | "1d" | "3d" | "1w" | "1M")
 }
@@ -355,6 +361,9 @@ fn parse_args() -> Result<SocketAddr, String> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Rustls can see multiple crypto providers through transitive dependency features.
+    // Register one explicitly so the first Binance TLS connection never panics.
+    ensure_crypto_provider();
     let address = parse_args().map_err(std::io::Error::other)?;
     let state = AppState {
         capture_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CAPTURES)),
@@ -385,6 +394,12 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installs_a_default_rustls_crypto_provider() {
+        ensure_crypto_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    }
 
     #[test]
     fn accepts_supported_intervals() {
