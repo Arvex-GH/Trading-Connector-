@@ -1,11 +1,11 @@
-# Local Binance Candle Stream (Rust prototype)
+# Candle
 
-A small local HTTP service for an AI agent or another local program. It connects to Binance's **public Spot WebSocket API** (no Binance account or API key) and returns each candle update received during a requested time window. The service and stream handling are implemented in Rust; Tokio keeps the HTTP server and WebSocket captures asynchronous, with no per-capture OS thread.
+Candle is a small local app for requesting public Binance Spot candle updates and seeing what was requested in a clean browser dashboard. The service and stream handling are written in Rust. The dashboard is served directly by the app—there is no separate frontend build step.
 
 ## Requirements
 
 - Rust toolchain with Cargo (install via [rustup](https://rustup.rs/)).
-- Outbound network access from the host to Binance at `wss://stream.binance.com:9443`.
+- Outbound network access from the host to Binance at `wss://stream.binance.com:9443` for candle captures.
 
 ## Build and run
 
@@ -15,62 +15,61 @@ From the repository directory:
 cargo run --release
 ```
 
-The first build downloads Rust dependencies; subsequent launches reuse the build. The server binds to `127.0.0.1:11200` by default. Stop with Ctrl+C.
+The server listens on `127.0.0.1:11200` by default. Open **http://127.0.0.1:11200** in a browser to view the activity dashboard. Use the theme control to switch between light and dark modes. Stop the service with Ctrl+C.
 
-To build a standalone executable:
+Build a standalone executable with:
 
 ```bash
 cargo build --release
 ```
 
-The binary is `target/release/candle-stream` (Windows: `target\release\candle-stream.exe`). Copy that executable to another computer with a compatible operating system/CPU and Internet access; no Python runtime is needed. For a different target platform, compile with that platform's Rust target/toolchain.
-
-You can set the bind address and port using flags or environment variables:
+The binary is `target/release/candle-stream` (Windows: `target\release\candle-stream.exe`). Copy it to a compatible computer with Internet access; no Python runtime is needed. To change the bind address or port, use flags or environment variables:
 
 ```bash
 cargo run --release -- --host 127.0.0.1 --port 11200
 # or set CANDLE_HOST and CANDLE_PORT
 ```
 
-Binding to `0.0.0.0` exposes the service to other devices on the network. Do so only on a trusted network: this prototype has no authentication.
+Binding to `0.0.0.0` exposes the service to other devices on the network. Do that only on a trusted network; this app does not have authentication.
 
-## Call the endpoint
+## Request candle data
 
-```bash
-curl 'http://127.0.0.1:11200/get-stream-candles/unplug=5'
+The dashboard at `/` shows recent requests in a human-readable format. It refreshes automatically, shows whether each request is in progress or complete, and displays the requested symbol, interval, capture length, returned update count, and request time. The dashboard has no chart. Recent activity is held in memory (up to 100 requests) and clears when the app stops.
+
+A local program or AI tool requests candle data with the HTTP endpoint:
+
+```text
+GET /get-stream-candles/unplug=5
 ```
 
-Default market is `BTCUSDT`, with Binance kline interval `1m`. Select another symbol and interval with query parameters:
+That example captures for five seconds. Defaults are `BTCUSDT` and the `1m` Binance candle interval. Both can be changed:
 
 ```text
 GET /get-stream-candles/unplug=10?symbol=ETHUSDT&interval=1m
 ```
 
-A local AI tool can use `fetch`:
+For example, a local tool can call it using `fetch`:
 
 ```js
 const response = await fetch(
   "http://127.0.0.1:11200/get-stream-candles/unplug=5?symbol=BTCUSDT&interval=1m",
-  { signal: AbortSignal.timeout(15_000) } // allow a little extra time for setup
+  { signal: AbortSignal.timeout(15_000) }
 );
-if (!response.ok) throw new Error(`Candle stream failed: ${response.status}`);
+if (!response.ok) throw new Error(`Candle request failed: ${response.status}`);
 const capture = await response.json();
-console.log(capture.events); // all updates received in the capture window
+console.log(capture.events);
 ```
 
-`unplug` accepts positive whole or decimal seconds, up to one hour. Supported Binance Spot kline intervals include `1m`, `5m`, `1h`, and `1d`. The HTTP request remains open for the requested capture duration after the WebSocket connects. Set the calling client's timeout longer than the capture window plus connection setup.
+The data endpoint returns JSON with capture times, an `event_count`, and an `events` array. Each event contains a candle snapshot with open/high/low/close, volumes, trade count, close status, and exchange event time. Price and volume values are strings to preserve decimal precision. `unplug` accepts positive whole or decimal seconds up to one hour. The HTTP request stays open for that capture duration after Binance connects; set the caller's timeout accordingly.
 
-Other endpoints:
+## Other endpoints
 
-- `GET /` or `GET /help` — usage and limits.
-- `GET /health` — lightweight health check; does not contact Binance.
+- `GET /` — browser dashboard.
+- `GET /api/activity` — recent request activity used by the dashboard.
+- `GET /health` — service health check; does not contact Binance.
 
-## Response and stream behavior
+At most eight candle captures run concurrently. Additional capture requests receive HTTP 429; invalid parameters return HTTP 400 and upstream failures return HTTP 502. CORS is enabled for local browser-based tools.
 
-Successful calls return JSON with `symbol`, `interval`, capture timestamps, `event_count`, and an `events` array. Each event contains the exchange timestamp and a candle snapshot with open/high/low/close, volumes, trade count, and whether the candle is closed. Prices and volumes remain strings to preserve exchange precision; exchange timestamps are milliseconds since Unix epoch, with UTC ISO timestamps also included.
+## Candle feed notes
 
-These are live kline updates, **not one-second candles**. Binance normally pushes updates about every two seconds while trades arrive. Quiet markets may yield fewer updates or none during a short capture. The endpoint does not backfill data from before the WebSocket connects. Maximum capture duration is 3,600 seconds; at most eight captures run concurrently (additional calls receive HTTP 429). Invalid input returns HTTP 400 and upstream failures return HTTP 502. CORS is enabled for local browser-based AI tools.
-
-## Prototype boundary
-
-This is a read-only market-data stream, not an order execution connector. It stores no history and cannot place orders. The host needs Internet access to Binance. Treat returned market data as untrusted external input, and apply caller-side timeouts and risk controls.
+Binance's Spot WebSocket sends live updates to the current candle, usually about every two seconds while trades are occurring. These are not one-second candles or individual trades. A quiet market may produce few or no updates in a short capture, and the app does not backfill updates from before the WebSocket connects. Candle is read-only: it does not keep market history or place orders.
