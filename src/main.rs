@@ -320,7 +320,7 @@ mod tests {
         let payload = json!({
             "stream": "btcusdt@kline_1m",
             "data": {
-                "e": "kline", "E": 1700000000000, "s": "BTCUSDT",
+                "e": "kline", "E": 1700000000000_i64, "s": "BTCUSDT",
                 "k": {
                     "t": 1699999980000_i64, "T": 1700000039999_i64, "s": "BTCUSDT", "i": "1m",
                     "o": "1.00000001", "c": "2.0", "h": "2.0", "l": "1.0", "v": "3.0",
